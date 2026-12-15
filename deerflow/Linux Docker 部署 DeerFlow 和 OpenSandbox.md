@@ -30,6 +30,8 @@ cd deerflow-docker
 ├── opensandbox/  # 独立 Compose、sandbox.toml、.env
 ├── WeKnora/      # WeKnora 官方仓库、网络覆盖文件、.env
 ├── deer-flow/    # DeerFlow 官方仓库、配置和生产 Compose 覆盖文件
+├── login.json    # WeKnora 和 DeerFlow 的初始登录信息
+├── README.md     # 容器管理、镜像构建和日志查看说明
 └── data/
     └── .deerflow/ # 默认的 DeerFlow 运行数据目录
 ~~~
@@ -271,6 +273,8 @@ ssh -NT -o ExitOnForwardFailure=yes \
 ~~~
 
 在客户端浏览器打开 [WeKnora](http://127.0.0.1:18980/)，完成首次账户设置。
+
+推荐本次部署将 WeKnora 和 DeerFlow 的登录地址、邮箱和初始密码保存在部署根目录的 `login.json` 中。
 
 用 WeKnora 空间 Owner 登录「API 集成 → API Keys」，为 DeerFlow 准备专用的**能力授权** Key。
 
@@ -630,6 +634,8 @@ deerflow_prod exec -T gateway python -c \
 1. 发一句普通消息，确认配置的模型能回复。
 2. 新建对话，发「在沙箱实际执行 `python --version`，把输出写入 `/mnt/user-data/outputs/check.txt` 并提供下载」。
 3. 下载并打开 `check.txt`，核对实际写入的 Python 版本。
+
+部署完成后，启动、关闭和重启容器、重建镜像以及查看和导出日志的命令，见部署根目录的 `README.md`。新开终端时，先按其中第 1 节定义快捷命令。
 
 ## 4.附录
 
