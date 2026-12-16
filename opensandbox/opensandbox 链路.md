@@ -12,57 +12,57 @@
 
 ## 1.1 调用树
 
-```text
-POST /v1/sandboxes
+```python
+POST /v1/sandboxes                                     
 │
-├── HTTP Middleware
-├── CreateSandboxRequest
+├── HTTP Middleware                                     
+├── CreateSandboxRequest                                将请求体解析为 Python 对象并校验参数格式
 │
-└── lifecycle.create_sandbox()
-    └── DockerSandboxService.create_sandbox()
-        ├── 参数校验
-        ├── _prepare_creation_context()
-        ├── future = loop.create_future()
+└── lifecycle.create_sandbox()                          API 路由入口，校验业务参数并将请求交给沙箱服务
+    └── DockerSandboxService.create_sandbox()           进入 Docker 后端的沙箱创建逻辑
+        ├── 参数校验 ，检查镜像、启动命令、超时时间、资源限制和网络配置
+        ├── _prepare_creation_context()                 生成 sandbox_id、创建时间和过期时间
+        ├── future = loop.create_future()               创建 Future，用于接收 Docker 工作线程返回的结果或异常
         │
-        ├── Thread(target=_run).start()
-        │   ├── _validate_volumes()
-        │   ├── _provision_sandbox()
-        │   │   ├── _build_labels_and_env()
-        │   │   ├── _resolve_image_auth()
-        │   │   ├── _prepare_ossfs_mounts()         本例没有挂载卷
-        │   │   ├── allocate_port_bindings()
+        ├── Thread(target=_run).start()                 启动独立工作线程，避免阻塞 FastAPI 事件循环
+        │   ├── _validate_volumes()                     	检查挂载目录和 Docker Volume，必要时创建托管卷
+        │   ├── _provision_sandbox()                    	准备运行环境并真正执行沙箱容器的创建和启动
+        │   │   ├── _build_labels_and_env()             		构建 Docker 容器标签和环境变量
+        │   │   ├── _resolve_image_auth()               		获取镜像仓库认证信息，确保目标镜像在本地可用
+        │   │   ├── _prepare_ossfs_mounts()             		准备 OSSFS 挂载并登记引用计数，本例没有挂载卷
+        │   │   ├── allocate_port_bindings()            		分配宿主机可用端口，建立与容器端口的映射关系
         │   │   │
-        │   │   ├── _create_and_start_container()
-        │   │   │   ├── api.create_container()       主容器
-        │   │   │   ├── _prepare_sandbox_runtime()
-        │   │   │   │   ├── _copy_execd_to_container()
-        │   │   │   │   │   ├── _fetch_execd_archive()
-        │   │   │   │   │   │   ├── 按平台查缓存，命中直接返回
-        │   │   │   │   │   │   └── 获取缓存锁，进入 ExitStack，再查一次缓存
-        │   │   │   │   │   │       ├── containers.create()       创建临时容器
-        │   │   │   │   │   │       ├── cleanup.callback(...)      #pr: 创建成功后立即登记删除回调
-        │   │   │   │   │   │       ├── start() → reload()        Docker 异常 → 503
-        │   │   │   │   │   │       ├── get_archive() → 写入缓存  读取必需文件失败 → 500
-        │   │   │   │   │   │       └── 退出 ExitStack，执行已登记的清理
-        │   │   │   │   │   │           └── _remove_execd_cache_container()  #pr: start() 或 reload() 失败也会执行
-        │   │   │   │   │   │               └── remove(force=True)
-        │   │   │   │   │   └── put_archive()
-        │   │   │   │   ├── _install_bootstrap_script()
-        │   │   │   │   └── 复制其他运行时文件
+        │   │   ├── _create_and_start_container()       		1. 创建主容器（包含注入 OpenSandbox 运行时） 2.启动容器
+        │   │   │   ├── api.create_container()          			创建主容器
+        │   │   │   ├── _prepare_sandbox_runtime()      				在主容器启动前准备 execd 和其他运行时文件
+        │   │   │   │   ├── _copy_execd_to_container() 						
+        │   │   │   │   │   ├── _fetch_execd_archive()获取与目标平台匹配的 execd tar 归档数据
+        │   │   │   │   │   │   ├── 按平台查缓存，如果内存中已有对应平台的归档数据则直接返回
+        │   │   │   │   │   │   └── 获取缓存锁，进入 ExitStack，再查一次缓存，防止并发重复初始化，并统一管理资源清理
+        │   │   │   │   │   │       ├── containers.create()使用 execd 镜像创建用于提取运行时文件的临时容器
+        │   │   │   │   │   │       ├── cleanup.callback(...) # pr 立即登记删除回调
+        │   │   │   │   │   │       ├── start() → reload()        启动临时容器并刷新容器状态，Docker 操作失败返回 503
+        │   │   │   │   │   │       ├── get_archive() → 写入缓存  提取 execd 等运行时文件并缓存，读取必需文件失败返回 500
+        │   │   │   │   │   │       └── 退出 ExitStack             无论正常返回还是抛出异常，都执行已登记的清理回调pr
+        │   │   │   │   │   │           └── _remove_execd_cache_container()  负责清理临时容器，清理失败时保留原始异常
+        │   │   │   │   │   │               └── remove(force=True)         强制删除用于提取运行时文件的临时容器
+        │   │   │   │   │   └── put_archive()          将 execd 归档数据写入并解压到主容器的 /opt/opensandbox 目录
+        │   │   │   │   ├── _install_bootstrap_script() 将 bootstrap.sh 启动脚本复制到主容器
+        │   │   │   │   └── 复制其他运行时文件          将可用的 bwrap、session-gate、launcher 等辅助程序复制到主容器
         │   │   │   │
-        │   │   │   └── container.start()            主容器
-        │   │   │       └── bootstrap.sh
-        │   │   │           └── execd --init
-        │   │   │               ├── HTTP Server :44772
-        │   │   │               └── sleep infinity
+        │   │   │   └── container.start()              启动已经完成运行时注入的主容器
+        │   │   │       └── bootstrap.sh               作为容器入口脚本，准备环境变量并启动 execd
+        │   │   │           └── execd --init           execd 成为容器内的 PID 1，负责子进程管理和信号转发
+        │   │   │               ├── HTTP Server :44772 启动 HTTP 服务，接收命令执行、文件操作等请求
+        │   │   │               └── sleep infinity     启动用户指定的业务进程，本例通过无限等待保持沙箱运行
         │   │   │
-        │   │   ├── finally: release_port_bindings()
-        │   │   ├── _schedule_expiration()           有过期时间才调度
-        │   │   └── return CreateSandboxResponse
-        │   └── loop.call_soon_threadsafe(...)          交回结果或异常
-        └── await future                             请求协程恢复执行
-            ├── 成功 → HTTP 202
-            └── 失败 → HTTPException → HTTP 503 等
+        │   │   ├── finally: release_port_bindings()   无论创建成功还是失败，都释放 Server 内存中的端口预留记录
+        │   │   ├── _schedule_expiration()             如果设置了过期时间，则启动定时器，到期后自动回收沙箱
+        │   │   └── return CreateSandboxResponse       构造并返回包含沙箱 ID、运行状态、创建时间和过期时间的响应对象
+        │   └── loop.call_soon_threadsafe(...)         将工作线程的执行结果或异常安全地提交给 FastAPI 事件循环
+        └── await future                               
+            ├── 成功 → HTTP 202                         将 CreateSandboxResponse 序列化为 JSON 返回客户端
+            └── 失败 → HTTPException → HTTP 503 等      根据具体异常生成对应的 HTTP 错误响应并返回客户端
 ```
 
 ## 1.2 主流程
@@ -112,10 +112,7 @@ POST /v1/sandboxes
               检查是否支持请求中的安全访问和网络策略
 
            2. resource_limits = self._prepare_resource_limits(request) → self._resolve_resource_limits(request) 将用户传入的资源限制转换成 Docker 使用的参数
-                  mem_limit = 536870912
-                  nano_cpus = 1000000000
-                  gpu_count = None
-                  disk_quota = None
+                  mem_limit = 536870912, nano_cpus = 1000000000, gpu_count = None, disk_quota = None
 
            3. self._validate_volume_definitions(request) 校验挂载卷定义
               await asyncio.to_thread(self._validate_network_exists) 将 Docker 网络检查交给线程池，等待检查完成(当前使用内置 bridge 网络，直接通过;还有自定义网络)
@@ -375,8 +372,7 @@ POST /v1/sandboxes
                                  ...
                              )
 
-                      7.3 loop.call_soon_threadsafe(future.set_result, result)
-                          Future 属于 FastAPI 事件循环，工作线程将写入结果的操作交回事件循环。
+                      7.3 loop.call_soon_threadsafe(future.set_result, result) Future 属于 FastAPI 事件循环，工作线程将写入结果的操作交回事件循环。
 
                   except BaseException as exc:
                       # 兜底清理创建过程中产生的托管卷
@@ -404,277 +400,725 @@ POST /v1/sandboxes
    3.3 客户端收到响应，本次 HTTP 请求结束
 ```
 
-# 2. Server 重启后的沙箱状态恢复与资源回收链路
 
-**入口**：Server 启动时，`DockerSandboxService.__init__()` 调用 `_restore_existing_sandboxes()`。这里不需要新的 `POST` 请求。Docker 容器还在，但旧 Server 进程里的定时器和挂载引用计数已经丢失，新进程要重新接管这些容器。
 
-**Issue：为什么最后一个沙箱都删了，OSSFS 目录还挂着？**
 
-假设 A、B 共用一个挂载目录。旧代码扫描到 A 时就启动了它的过期定时器。如果 A 在共享计数表更新前到期，回调会删除 A，但从共享表读到的引用数是 `0`，于是跳过扣减。扫描结束后，Server 又把局部统计的 `2` 写进共享表。此时只有 B 在用这个目录，删除 B 却只能把计数从 `2` 减到 `1`，因此没有触发卸载。
 
-**PR：先恢复完整的引用计数，再启动过期定时器。**
+# 2.docker沙箱关闭链路
 
-在 `docker_service.py` 的 `_restore_existing_sandboxes()` 里，扫描到未过期的沙箱时，先把它放进 `pending_expirations`。等所有容器扫描完，将完整的引用计数写入服务实例，再逐个调用 `_schedule_expiration()`。这样即使 A 的回调立刻执行，也能读到 `2`。**改动只在恢复流程里，自动过期和手动删除仍用原来的释放逻辑。**
+## 2.1调用树
 
-## 2.1 调用树
+```python
+POST /v1/sandboxes/{sandbox_id}/pause                   用户请求暂停沙箱，本例包含一个主容器和一个 egress sidecar
+│
+├── HTTP Middleware                                    请求 ID、日志追踪、并发限制、身份认证等
+├── FastAPI 解析路径参数 sandbox_id
+├── run_in_threadpool()                                将同步路由交给工作线程执行，避免阻塞事件循环
+│
+└── lifecycle.pause_sandbox()                          API 路由入口
+    └── DockerSandboxService.pause_sandbox()
+        ├── _sandbox_lifecycle_lock(sandbox_id)         获取当前沙箱的生命周期锁
+        │   ├── _lifecycle_locks_guard                 保护生命周期锁的查询和创建
+        │   ├── _lifecycle_locks.get(sandbox_id)       获取已有锁，不存在则创建 Lock()
+        │   └── with lock                              等待同一沙箱的其他生命周期操作结束
+        │
+        └── _pause_sandbox_locked()
+            ├── _get_container_by_sandbox_id()         查询沙箱主容器
+            │   ├── containers.get("sandbox-{id}")     优先通过确定的容器名称查询
+            │   │   └── api.inspect_container()
+            │   │       └── GET /containers/{id}/json 获取容器详细信息
+            │   ├── 校验 SANDBOX_ID_LABEL              确认容器属于目标沙箱
+            │   ├── containers.list(filters=...)       名称查询未命中时，通过 Label 查找
+            │   └── 未找到 → HTTP 404
+            │
+            ├── 检查主容器 State
+            │   ├── Running=True 且 Paused=False       允许执行暂停
+            │   └── 容器未运行或已经暂停
+            │       ├── _pending_sidecar_pauses.get()  #pr: 查询上次暂停是否存在尚未完成的 sidecar 操作
+            │       ├── 校验主容器 ID 和暂停状态         #pr: 确认仍然是原来的主容器
+            │       ├── _reconcile_sidecar_pause()     #pr: 尝试补齐上次未完成的暂停操作
+            │       │   ├── 成功补齐 → HTTP 202         #pr: 不重复暂停主容器
+            │       │   └── 无法确认 → HTTP 500         #pr: 保留待处理记录
+            │       └── 其他情况 → HTTP 409             沙箱不处于可暂停状态
+            │
+            ├── 读取容器 Labels
+            │   └── egress_expected                    判断当前沙箱是否应该存在 egress sidecar
+            │
+            ├── _get_egress_sidecars()                 查询与沙箱关联的辅助容器
+            │   └── containers.list(all=True, filters={"label": ...})
+            │       ├── GET /containers/json           根据 EGRESS_SIDECAR_LABEL 筛选容器
+            │       └── containers.get(id)             获取每个辅助容器的详细状态
+            │
+            ├── container.pause()                      先暂停主容器，停止沙箱内的业务进程
+            │   └── api.pause(container.id)
+            │       └── POST /containers/{id}/pause    Docker Engine 冻结容器内的进程
+            │           ├── 成功 → HTTP 204
+            │           └── DockerException
+            │               ├── _raise_if_lifecycle_race()
+            │               │   ├── 容器已经删除 → HTTP 404
+            │               │   └── 已暂停等已知状态冲突 → HTTP 409
+            │               └── 其他失败 → HTTP 500
+            │
+            ├── _pending_sidecar_pauses.pop()          #pr: 清除之前遗留的暂停补偿记录
+            │
+            ├── _persist_transition(id, "Paused")      记录主容器进入暂停状态的时间
+            │   └── DockerMetadataStore.set_transition()
+            │       ├── 获取元数据写入锁
+            │       └── _write_file()
+            │           ├── 写入临时 JSON 文件          保存 state 和 last_transition_at
+            │           └── tmp.replace(path)          原子替换正式元数据文件
+            │
+            ├── 检查 egress_expected and not sidecars
+            │   └── 应存在但未找到 → HTTP 500           保持主容器暂停，不继续执行
+            │
+            ├── was_paused = {id: Paused}              #pr: 保存每个 sidecar 操作前的暂停状态及原始 ID
+            ├── paused_sidecars = []                   记录本次已经成功暂停的辅助容器
+            │
+            ├── try: 遍历 sidecars
+            │   ├── 已经暂停 → continue                跳过原本就已暂停的容器
+            │   ├── 未运行 → raise DockerException
+            │   ├── sidecar.pause()                    再暂停辅助容器
+            │   │   └── api.pause(sidecar.id)
+            │   │       └── POST /containers/{id}/pause
+            │   └── paused_sidecars.append(sidecar)    登记本次成功暂停的辅助容器
+            │
+            ├── except DockerException                 Docker 明确返回操作失败
+            │   ├── reversed(paused_sidecars)          逆序遍历本次已暂停的辅助容器
+            │   │   └── paused_sidecar.unpause()       恢复本次已经暂停的辅助容器
+            │   ├── container.unpause()                回滚主容器的暂停操作
+            │   │   └── POST /containers/{id}/unpause
+            │   ├── _persist_transition("Running")     主容器回滚成功后更新时间戳
+            │   ├── rollback_errors                    收集回滚过程中出现的异常
+            │   └── raise HTTPException → HTTP 500
+            │
+            ├── except _PAUSE_TRANSPORT_ERRORS         #pr: 捕获断连、超时、分块传输异常等结果不确定的错误
+            │   ├── _pending_sidecar_pauses[id]        #pr: 保存主容器 ID 和 sidecar 原始暂停状态
+            │   │
+            │   └── _reconcile_sidecar_pause()         #pr: 根据 Docker 实际状态决定是否补做暂停
+            │       ├── running_sidecars()             #pr: 第一轮重新检查容器状态
+            │       │   ├── inspect_original(main_id)  #pr: 按原始 ID 查询主容器
+            │       │   │   ├── containers.get(id)
+            │       │   │   │   └── GET /containers/{id}/json
+            │       │   │   ├── 校验 ID、Running、Paused、Restarting、Dead、Status
+            │       │   │   └── 主容器不再暂停 → 抛出异常
+            │       │   │
+            │       │   └── 遍历原始 sidecar ID
+            │       │       ├── inspect_original(sidecar_id)
+            │       │       ├── 当前已暂停 → continue       #pr: 请求实际执行成功，只是响应丢失
+            │       │       ├── 原本已暂停但现在运行 → 异常   #pr: 不擅自改变非本次操作造成的状态
+            │       │       └── 当前仍运行 → running.append()
+            │       │
+            │       ├── 遍历 running                    #pr: 只对尚未暂停的辅助容器补做一次
+            │       │   └── sidecar.pause()
+            │       │       ├── 成功 → 继续
+            │       │       ├── 409 already paused     #pr: 原请求可能延迟完成，继续复查
+            │       │       ├── 再次传输异常 → break     #pr: 停止补做，进入状态复查
+            │       │       └── 其他明确错误 → 抛出异常
+            │       │
+            │       ├── running_sidecars()             #pr: 发生补做后，再次查询双方实际状态
+            │       │   ├── 仍有 sidecar 运行 → HTTP 500，保留待处理记录
+            │       │   └── 无法确认状态 → HTTP 500，保留待处理记录
+            │       │
+            │       ├── _pending_sidecar_pauses.pop()   #pr: 确认全部暂停后清除待处理记录
+            │       └── return bool(running)           #pr: 返回本次是否进行了补做
+            │
+            └── 退出 _sandbox_lifecycle_lock()         无论成功还是异常，释放当前沙箱的生命周期锁
+                ├── 成功 → HTTP 202                    返回空响应
+                └── 失败 → HTTPException               返回对应的 404、409、500 等错误
 
-```text
-opensandbox-server
-└── cli.main() → uvicorn.run("opensandbox_server.main:app")
-    └── 加载 main.py → api.diagnostics → api.lifecycle
-        └── sandbox_service = create_sandbox_service()       runtime.type = "docker"
-            └── DockerSandboxService.__init__()
-                ├── docker.from_env()，初始化内存表和锁
-                └── _restore_existing_sandboxes()
-                    ├── containers.list(all=True, ignore_removed=True)
-                    ├── for container in containers
-                    │   ├── _parse_and_accumulate_mount_refs()  先统计挂载引用
-                    │   └── _get_tracked_expiration()           再按截止时间分类
-                    │       ├── 无截止时间 → 不设定时器，保留挂载引用
-                    │       ├── 已过期 → expired_entries
-                    │       └── 未过期 → pending_expirations    #pr: 先入队，不启动 Timer
-                    ├── _ossfs_mount_ref_counts = restored_mount_refs  写入完整计数
-                    ├── 遍历 pending_expirations
-                    │   └── _schedule_expiration("a", T)            #pr: 计数全部写入后再启动 Timer
-                    │       └── timer.start()                   独立线程，启动流程不等待
-                    │           └── 到期后 _expire_sandbox("a")
-                    │               └── _expire_sandbox_locked()
-                    │                   ├── 查容器，复核截止时间；已续期则重新调度
-                    │                   ├── kill() → remove(force=True)
-                    │                   ├── 清理定时器、sidecar 等关联资源
-                    │                   ├── _release_ossfs_mounts([K])
-                    │                   │   └── _release_ossfs_mount(K)   2 → 1，不卸载
-                    │                   └── 清理托管卷和元数据
-                    ├── 遍历 expired_entries → _expire_sandbox(..., fallback_mount_keys=...)
-                    │   扫描时已过期的沙箱由启动线程直接清理
-                    └── 检查孤立的 sidecar，返回初始化流程
 
-DELETE /v1/sandboxes/b                                     后续一次独立的 HTTP 请求
-└── lifecycle.delete_sandbox("b")
-    └── DockerSandboxService.delete_sandbox("b")
-        └── _delete_sandbox_locked("b")
-            ├── 查容器 → 读取挂载路径 → kill() → remove(force=True)
-            ├── 清理定时器、sidecar 等关联资源
-            ├── _release_ossfs_mounts([K])
-            │   └── _release_ossfs_mount(K)                    最后一个引用，移除计数
-            │       └── 如果 K 仍是挂载点 → _unmount_ossfs_path(K)
-            └── 清理托管卷和元数据，返回路由 → HTTP 204
+GET /v1/sandboxes/{sandbox_id}                         用户查询暂停后的沙箱状态
+│
+└── lifecycle.get_sandbox()
+    └── DockerSandboxService.get_sandbox()
+        ├── _get_container_by_sandbox_id()             重新查询主容器
+        └── _container_to_sandbox()
+            ├── _container_lifecycle_state()           根据主容器状态判断 Running / Paused
+            ├── _metadata_store.get_transition_time()  获取与当前状态匹配的转换时间
+            ├── _get_tracked_expiration()              获取过期时间
+            ├── 构建 SandboxStatus 和 Sandbox
+            └── HTTP 200                               返回沙箱信息，仅根据主容器判断运行状态
+
+
+POST /v1/sandboxes/{sandbox_id}/resume                 用户请求恢复沙箱
+│
+├── HTTP Middleware
+├── ResumeSandboxRequest                               可选请求体
+│
+└── lifecycle.resume_sandbox()
+    ├── 检查 request.timeout                           不支持显式设置恢复超时时间，否则返回 400
+    │
+    └── DockerSandboxService.resume_sandbox()
+        ├── _sandbox_lifecycle_lock(sandbox_id)         获取同一把生命周期锁
+        │
+        └── _resume_sandbox_locked()
+            ├── _get_container_by_sandbox_id()         查询主容器
+            ├── 检查 State.Paused
+            │   └── 未暂停 → HTTP 409
+            │
+            ├── 读取 Labels，判断 egress_expected
+            ├── _get_egress_sidecars()                 获取辅助容器
+            ├── 应存在但未找到 → HTTP 500               保持主容器暂停
+            │
+            ├── resumed_sidecars = []                  记录本次成功恢复的辅助容器
+            ├── resuming_main = False                  标记当前是否正在恢复主容器
+            │
+            ├── try:
+            │   ├── 遍历 sidecars
+            │   │   ├── 已经运行 → continue
+            │   │   ├── 未暂停且未运行 → DockerException
+            │   │   ├── sidecar.unpause()              先恢复辅助容器
+            │   │   │   └── api.unpause(sidecar.id)
+            │   │   │       └── POST /containers/{id}/unpause
+            │   │   └── resumed_sidecars.append()
+            │   │
+            │   ├── resuming_main = True
+            │   └── container.unpause()                再恢复主容器
+            │       └── POST /containers/{id}/unpause
+            │
+            ├── except DockerException
+            │   ├── reversed(resumed_sidecars)
+            │   │   └── sidecar.pause()                重新暂停本次已恢复的辅助容器
+            │   ├── 收集 rollback_errors
+            │   ├── _raise_if_lifecycle_race()         主容器恢复失败且回滚成功时，识别 404/409
+            │   └── 其他失败 → HTTP 500
+            │
+            ├── _pending_sidecar_pauses.pop()          #pr: 恢复成功后清除遗留的暂停补偿记录
+            ├── _persist_transition(id, "Running")     持久化恢复时间
+            └── 释放生命周期锁 → HTTP 202
+
+
+沙箱删除时的关联清理
+└── _cleanup_egress_sidecar(sandbox_id)
+    └── _pending_sidecar_pauses.pop()                  #pr: 删除辅助容器时清除对应的内存记录
 ```
 
 ## 2.2 主流程
 
-第 1 节的示例没有传 `volumes`。这里换成两个已经创建好的沙箱，看看创建时写入的标签在重启后怎么用。假设容器及宿主机挂载都还在，A 没有续期，B 在 A 过期清理结束后才被手动删除。
+```python
+1. Server 启动，初始化 Docker 沙箱服务
 
-```text
-K = "/mnt/ossfs/bucket-test-3/task-001"    两个沙箱共用的宿主机挂载路径
-T = 2030-01-01 00:00:00 UTC               A 的过期时间
+   1.1 sandbox_service = create_sandbox_service()
+       selected_type = active_config.runtime.type
+       selected_type == "docker" → DockerSandboxService(config=active_config)
 
-重启前，_provision_sandbox() 把每个沙箱使用的挂载路径写入容器的 Labels：
+       初始化 Docker SDK 客户端、元数据存储和生命周期锁
 
-    Docker 标签                         sandbox-a          sandbox-b
-    opensandbox.io/id                   "a"                "b"
-    opensandbox.io/ossfs-mounts         JSON 数组 [K]       JSON 数组 [K]
-    opensandbox.io/expires-at           T                  无
-    opensandbox.io/manual-cleanup       无                 "true"
+       self._pending_sidecar_pauses = {}               #pr: 保存因传输中断而尚未完成的暂停操作
 
-容器标签记录的是“我用了哪些路径”。Server 把它们加在一起，才知道“一条路径有几个使用者”。
+   1.2 app.include_router(router, prefix="/v1")
+       注册沙箱暂停、恢复、查询等接口
 
 
-1. Server 启动，创建管理沙箱的服务对象
+2. POST /v1/sandboxes/{sandbox_id}/pause               用户请求暂停沙箱
 
-   1.1 cli.main() → load_config() → uvicorn.run("opensandbox_server.main:app", ...)
+   本例初始状态：
+       主容器 main     Running=True，Paused=False
+       辅助容器 side   Running=True，Paused=False
 
-   1.2 工作进程加载 main.py，导入 api.diagnostics 时又导入 api.lifecycle。
-       lifecycle.py 顶层执行 sandbox_service = create_sandbox_service()
-       services/factory.py 根据 runtime.type 选择 DockerSandboxService(config=active_config)。
+   2.1 HTTP Middleware
+       执行请求追踪、并发限制、身份认证等操作
 
-       第 1 节的 POST 请求用的是这里创建好的 sandbox_service。
-       每次收到 POST 时不会重新扫描全部容器。
+   2.2 FastAPI 解析 sandbox_id
+       run_in_threadpool() 将同步路由交给工作线程执行
 
-   1.3 DockerSandboxService.__init__()
-       self._metadata_store = DockerMetadataStore()
-       self.docker_client = docker.from_env(...)
-       self._sandbox_expirations = {}        每个沙箱的截止时间
-       self._expiration_timers = {}          每个沙箱的定时器
-       self._ossfs_mount_ref_counts = {}     按挂载路径统计的共享引用计数
-
-       初始化相关锁后，同步调用 self._restore_existing_sandboxes()。
+   2.3 lifecycle.pause_sandbox(sandbox_id)
+       sandbox_service.pause_sandbox(sandbox_id)
 
 
-2. _restore_existing_sandboxes() 从 Docker 重建内存状态
+3. DockerSandboxService.pause_sandbox(sandbox_id)
 
-   2.1 try:
-           containers = self.docker_client.containers.list(all=True, ignore_removed=True)
-       except DockerException:
-           记录错误并重新抛出，阻断启动，避免遗漏已有沙箱的过期管理。
+   3.1 with self._sandbox_lifecycle_lock(sandbox_id)
 
-       all=True 也会列出已停止的容器。查询期间已被删除的容器会被跳过。
-       本例返回 [sandbox_a, sandbox_b]。
+       with self._lifecycle_locks_guard:
+           lock = self._lifecycle_locks.get(sandbox_id)
 
-   2.2 restored_mount_refs = {}             只供本轮扫描使用的局部表
-       pending_expirations = []             暂存 (sandbox_id, expires_at)
-       expired_entries = []                 暂存 (sandbox_id, mount_keys)
-       now = datetime.now(timezone.utc)     循环开始前取一次时间；本例此时离 T 还剩 1 秒
+           if lock is None:
+               lock = Lock()
+               self._lifecycle_locks[sandbox_id] = lock
 
-   2.3 for container in containers:
+       with lock:
+           获取当前沙箱独立的生命周期锁
+           同一沙箱的暂停、恢复、删除等操作需要等待该锁释放
 
-           2.3.1 读取 container.attrs["Config"]["Labels"]
-                 if 是 egress sidecar: 记录它关联的沙箱 ID，continue
-                 if 没有 SANDBOX_ID_LABEL: continue
+   3.2 self._pause_sandbox_locked(sandbox_id)
 
-           2.3.2 mount_keys = _parse_and_accumulate_mount_refs(labels)
-                 解析 opensandbox.io/ossfs-mounts，标签缺失或 JSON 无效时按空列表处理。
-                 for key in 有效的挂载路径:
-                     restored_mount_refs[key] = restored_mount_refs.get(key, 0) + 1
+       3.2.1 container = self._get_container_by_sandbox_id(sandbox_id)
 
-                 先统计引用，再判断过期时间。没有定时器的 B 也在使用 K。
+             containers.get(f"sandbox-{sandbox_id}")
+                 api.inspect_container()
+                 GET /containers/{id}/json
 
-           2.3.3 expires_at = self._get_tracked_expiration(sandbox_id, labels)
-                 按顺序查找，找到即返回：
-                     ① _sandbox_expirations 里的内存记录
-                     ② _metadata_store.get_expiration() 读取持久化的续期结果
-                     ③ Docker 容器上创建时的 expires-at 标签
-                 都没有则返回 None。
+             if 找到容器且 SANDBOX_ID_LABEL 匹配:
+                 return container
 
-           2.3.4 按截止时间分类，循环内不启动 Timer
+             否则通过 Label 查询容器列表
 
-                 if expires_at is None:
-                     手动清理的沙箱正常保留；若也没有手动清理标记则记录警告。
-                     continue
+             if 没有找到目标容器:
+                 raise HTTPException(404)
 
-                 if expires_at <= now:
-                     expired_entries.append((sandbox_id, mount_keys))
-                     continue
+             return containers[0]
 
-                 pending_expirations.append((sandbox_id, expires_at))  #pr: 扫描时只记录 ID 和截止时间
+       3.2.2 state = container.attrs.get("State", {})
 
-       扫描结束：
-           A 有截止时间且尚未过期 → pending_expirations = [("a", T)]
-           B 需要手动清理         → 不进任何过期队列，但它的引用已经计入
-           expired_entries = []
-           restored_mount_refs = {K: 2}              局部表已有两个引用
-           self._ossfs_mount_ref_counts = {}         回调读取的共享表仍为空
+             if not state.Running or state.Paused:
 
-   2.4 with self._ossfs_mount_lock:
-           self._ossfs_mount_ref_counts = restored_mount_refs
+                 pending = self._pending_sidecar_pauses.get(sandbox_id)
+                                                        #pr: 判断是不是上次暂停未完成后的重复请求
 
-       这行执行之后，回调才能读到 {K: 2}。
-       旧代码在 2.3.4 就调用 _schedule_expiration()，回调可能赶在这行之前运行。
-       原来的锁只能保护一次读写，不能保证“写入完整计数”一定早于“第一次读取”。
+                 if pending 存在
+                    and pending[0] == container.id
+                    and state.Running
+                    and state.Paused:
 
-   2.5 for sandbox_id, expires_at in pending_expirations:
-           self._schedule_expiration(sandbox_id, expires_at)  #pr: 移到计数表写入之后，避免回调漏减引用
+                     if self._reconcile_sidecar_pause(sandbox_id, *pending):
+                         return                         #pr: 成功补齐辅助容器，直接结束本次暂停
 
-       本例只给 A 创建定时器。进入 _schedule_expiration("a", T)：
+                 raise HTTPException(409)
+                     SANDBOX_NOT_RUNNING
 
-       2.5.1 delay = max(0.0, (T - datetime.now(timezone.utc)).total_seconds())
-             调度时重新看时钟。扫描开始时 A 还剩 1 秒，到这里可能已经到期。
+             本例主容器正在运行且尚未暂停，继续执行
 
-       2.5.2 timer = Timer(delay, self._expire_sandbox, args=("a",))
-             timer.daemon = True
-             with self._expiration_lock:
-                 取消同一沙箱之前的定时器（如果有）。
-                 self._sandbox_expirations["a"] = T
-                 self._expiration_timers["a"] = timer
+       3.2.3 labels = container.attrs["Config"]["Labels"]
+             egress_expected = bool(labels.get(SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY))
 
-       2.5.3 timer.start()  启动线程和定时器线程从此可以并发，双方不等待对方完成。
+             判断当前沙箱是否需要配套的 egress sidecar
 
-       2.5.A 启动线程继续 _restore_existing_sandboxes()
-             for sandbox_id, cached_keys in expired_entries:
-                 self._expire_sandbox(sandbox_id, fallback_mount_keys=cached_keys)
+       3.2.4 sidecars = self._get_egress_sidecars(sandbox_id)
 
-             已经过期的沙箱在当前线程同步清理。本例列表为空。
-             检查之前记下的 sidecar，确认关联沙箱不存在时清理孤立的 sidecar。
-             返回 __init__()，完成运行时初始化。应用注册路由并通过启动检查后接收请求。
+             containers.list(
+                 all=True,
+                 filters={"label": f"{EGRESS_SIDECAR_LABEL}={sandbox_id}"}
+             )
 
-       2.5.B Timer 线程等待 delay 秒。如果等待期间被取消，就不执行回调。
-             否则执行 self._expire_sandbox("a")，继续第 3 步。
-             即使回调在 timer.start() 返回前就执行，2.4 也已经完成。
+             GET /containers/json                       获取匹配的辅助容器列表
+             GET /containers/{id}/json                  获取每个辅助容器的详细状态
+
+             if 查询发生 DockerException:
+                 raise HTTPException(500)
+                     此时主容器还没有暂停
+
+             本例 sidecars = [side]
+
+       3.2.5 try:
+                 container.pause()
+
+                 Docker SDK → api.pause(container.id)
+                     POST /containers/{id}/pause
+                     Docker Engine 暂停主容器内的所有进程
+
+             except DockerException as exc:
+                 self._raise_if_lifecycle_race(sandbox_id, exc, "pause")
+
+                     if DockerNotFound:
+                         raise HTTPException(404)
+
+                     if 已知的容器状态冲突:
+                         再次查询容器是否存在
+                         raise HTTPException(409)
+
+                 其他错误 → raise HTTPException(500)
+
+             当前状态：
+                 main = Paused
+                 side = Running
+
+       3.2.6 self._pending_sidecar_pauses.pop(sandbox_id, None)
+                                                        #pr: 主容器开始新一轮暂停，旧补偿记录失效
+
+       3.2.7 self._persist_transition(sandbox_id, "Paused")
+
+             self._metadata_store.set_transition(
+                 sandbox_id, "Paused", datetime.now(timezone.utc)
+             )
+
+                 with self._lock:
+                     _write_file(path, payload)
+
+                         写入临时 JSON 文件
+                         tmp.replace(path) 原子替换正式文件
+
+             保存：
+                 {
+                     "state": "Paused",
+                     "last_transition_at": 当前时间
+                 }
+
+             if 持久化发生 OSError:
+                 记录 warning，不中断后续 Docker 操作
+
+       3.2.8 if egress_expected and not sidecars:
+                 raise HTTPException(500)
+
+             应该存在辅助容器却没有找到时，保持主容器暂停
+
+             如果本来就没有配置 sidecar，后面的循环为空，正常结束
+
+       3.2.9 was_paused = {
+                 s.id: s.attrs["State"].get("Paused", False)
+                 for s in sidecars
+             }                                          #pr: 保存操作前的辅助容器状态，区分原本已暂停和本次暂停
+
+             本例 was_paused = {"side": False}
+
+             paused_sidecars = []
+             用于记录本次已经明确暂停成功的辅助容器
+
+       3.2.10 try:
+                  for sidecar in sidecars:
+
+                      if sidecar.Paused:
+                          continue                      原本已经暂停，不重复操作
+
+                      if not sidecar.Running:
+                          raise DockerException
+
+                      sidecar.pause()
+                          api.pause(sidecar.id)
+                          POST /containers/{id}/pause
+                          Docker Engine 暂停辅助容器
+
+                      paused_sidecars.append(sidecar)
+
+              正常执行完成：
+                  main = Paused
+                  side = Paused
+
+              跳过下面的异常处理，进入第 4 步
 
 
-3. A 自动过期，释放它占用的一个引用
+       3.2.11 except DockerException as exc:
+              Docker 明确返回操作失败，执行原有补偿逻辑
 
-   3.1 _expire_sandbox("a")
-       with self._sandbox_lifecycle_lock("a"):
-           self._expire_sandbox_locked("a", fallback_mount_keys=None)
+              rollback_errors = []
 
-       同一个服务实例内，对同一个沙箱的自动过期和手动删除按 ID 串行执行。
+              for paused_sidecar in reversed(paused_sidecars):
+                  try:
+                      paused_sidecar.unpause()
+                      逆序恢复本次已经暂停成功的辅助容器
 
-   3.2 container = self._get_container_by_sandbox_id("a")
-       先按名字 sandbox-a 获取并核对 ID，不匹配或不存在则按 ID 标签查找。
+                  except DockerException:
+                      收集回滚错误
 
-       if 确认容器不存在:
-           清理残留的 sidecar、过期追踪、OEM 卷和元数据。
-           只有传入 fallback_mount_keys 时才按缓存路径释放引用，然后 return。
-           本例 A 由 Timer 触发，不带缓存路径；2.5.A 的同步清理才传。
-       if 其他查询错误:
-           若内存记录显示已经续期则 return，否则 30 秒后重试，保留已有的回退路径。
-           return
+              try:
+                  container.unpause()
+                  POST /containers/{id}/unpause
+                  恢复主容器
 
-   3.3 current_expires = self._get_tracked_expiration("a", labels)
-       if current_expires and current_expires > 当前时间:
-           self._schedule_expiration("a", current_expires, update_expiration=False)
-           return    等待期间发生了续期，不能按旧截止时间删除容器。
+              except DockerException:
+                  收集主容器回滚错误
 
-   3.4 从容器标签读出 mount_keys = [K]，先保存路径，再删除容器。
-       if 容器正在运行:
-           container.kill()    Docker 报错时记录警告，仍尝试强制删除。
+              else:
+                  self._persist_transition(sandbox_id, "Running")
+                  主容器恢复成功，更新状态转换时间
 
-       try:
-           container.remove(force=True)
-       except DockerException:
-           _schedule_expiration("a", 当前时间 + 30 秒, update_expiration=False)
-           return    本轮不减引用。重试时重新查询容器，避免重复释放。
+              raise HTTPException(500)
+                  SANDBOX_PAUSE_FAILED
 
-   3.5 删除成功，_remove_expiration_tracking("a") 移除定时器和截止时间。
-       清理关联的 sidecar，按需清理 JWKS 缓存和 Windows OEM 卷。
-
-       self._release_ossfs_mounts([K]) → self._release_ossfs_mount(K)
-           校验路径，在 _ossfs_path_lock(K) 内操作同一个挂载点。
-           with self._ossfs_mount_lock:
-               current = self._ossfs_mount_ref_counts.get(K, 0)
-               if current <= 0: 记录警告并 return
-               if current > 1:
-                   self._ossfs_mount_ref_counts[K] = current - 1
-                   return
-
-           本次 current = 2，减到 1 就返回。B 还在使用 K，不能卸载。
-
-   3.6 清理 A 的托管卷，_metadata_store.delete("a") 删除元数据、过期和状态记录。
-       释放 A 的生命周期锁，Timer 回调结束。这里没有 HTTP 响应。
+              本例如果第二步明确返回 Docker 500，且回滚成功：
+                  main = Running
+                  side = Running
 
 
-4. 用户手动删除 B，释放最后一个引用
+       3.2.12 except _PAUSE_TRANSPORT_ERRORS:            #pr: 处理无法确定 Docker 是否已经执行暂停的传输异常
 
-   4.1 DELETE /v1/sandboxes/b → api/lifecycle.py 的 delete_sandbox()
-       调用同一个 sandbox_service.delete_sandbox("b")。
+              包括：
+                  requests.exceptions.ConnectionError
+                  requests.exceptions.Timeout
+                  requests.exceptions.ChunkedEncodingError
+                  TimeoutError
 
-   4.2 with self._sandbox_lifecycle_lock("b"):
-           self._delete_sandbox_locked("b")
+              此时存在两种可能：
 
-       查询 B，读出 mount_keys = [K]。执行 kill() 和 remove(force=True)。
-       已停止的容器可继续删除。若容器不存在、正在被删除或发生其他 Docker 删除错误，
-       按情况返回 404、409 或 500，不走后面的正常释放流程。
+                  情况 A：Docker 执行暂停之前发生断连
+                      main = Paused
+                      side = Running
 
-   4.3 清理过期追踪及关联资源，调用与 A 相同的释放函数：
-       _release_ossfs_mounts([K]) → _release_ossfs_mount(K)
+                  情况 B：Docker 已经执行暂停，但返回响应时断连
+                      main = Paused
+                      side = Paused
 
-           with self._ossfs_path_lock(K):
-               with self._ossfs_mount_lock:
-                   current = self._ossfs_mount_ref_counts.get(K, 0)
-                   本次 current == 1，已经是最后一个使用者。
-                   self._ossfs_mount_ref_counts.pop(K, None)
+              两种情况抛出的异常可能完全相同，不能直接执行原有回滚逻辑
 
-               if os.path.ismount(K):
-                   self._unmount_ossfs_path(K)
+              self._pending_sidecar_pauses[sandbox_id] = (
+                  container.id,
+                  was_paused
+              )                                         #pr: 记录本次未确认完成的暂停操作
 
-               已放开全局计数锁，但仍持有 K 的路径锁。
-               新沙箱若要复用 K，必须等这次卸载结束，其他路径不必等待。
+              self._reconcile_sidecar_pause(
+                  sandbox_id,
+                  container.id,
+                  was_paused
+              )                                         #pr: 在原生命周期锁内重新检查并补齐状态
 
-   4.4 _unmount_ossfs_path(K) 先执行 fusermount -u K，返回非零再尝试 umount K。
-       两者都返回非零时抛出 HTTPException，外层 _release_ossfs_mounts() 记录警告。
-       所以计数表中没有 K，不等于宿主机一定已卸载成功。
 
-   4.5 清理 B 的托管卷和元数据，释放生命周期锁，返回路由。
-       return Response(status_code=204)    本次手动删除请求结束。
+              3.2.12.1 running = running_sidecars()      #pr: 第一轮复查
+
+                         inspect_original(main_id)
+
+                             current = self.docker_client.containers.get(main_id)
+                                 GET /containers/{main_id}/json
+
+                             获取 Docker 最新状态，不使用之前的缓存对象
+
+                             if 容器 ID 不匹配
+                                or Running 不为 True
+                                or Paused 不是布尔值
+                                or 容器正在重启
+                                or 容器已经死亡
+                                or Status 与 Paused 状态矛盾:
+
+                                 raise DockerException
+
+                             return current
+
+                         if 主容器不再处于暂停状态:
+                             raise DockerException
+
+                         running = []
+
+                         for sidecar_id, previously_paused in was_paused.items():
+
+                             sidecar = inspect_original(sidecar_id)
+                                 按原始 ID 重新查询辅助容器
+
+                             if sidecar.Paused:
+                                 continue               已经暂停，不需要补做
+
+                             if previously_paused:
+                                 raise DockerException  原本已暂停的容器发生了非预期状态变化
+
+                             running.append(sidecar)
+
+                         return running
+
+
+              3.2.12.2 for sidecar in running:          #pr: 只补做仍然运行的辅助容器
+
+                         try:
+                             sidecar.pause()
+                             POST /containers/{id}/pause
+
+                         except APIError as exc:
+
+                             if 不是 409 already paused:
+                                 raise
+
+                             原请求可能在复查和补做之间执行完成
+                             不直接认定成功，继续进行最终复查
+
+                         except _PAUSE_TRANSPORT_ERRORS:
+                             break                      再次断连，不进行无限重试
+
+
+              3.2.12.3 if running and running_sidecars():
+                             raise DockerException      #pr: 补做后再次检查，仍有容器运行则失败
+
+                         情况 A：第一次断连发生在执行之前
+
+                             第一轮复查：
+                                 main = Paused
+                                 side = Running
+
+                             running = [side]
+                             sidecar.pause() 补做一次
+
+                             第二轮复查：
+                                 main = Paused
+                                 side = Paused
+
+                         情况 B：第一次断连发生在执行之后
+
+                             第一轮复查：
+                                 main = Paused
+                                 side = Paused
+
+                             running = []
+                             跳过补做和第二轮复查
+                             不执行 container.unpause()
+
+
+              3.2.12.4 except (DockerException, RequestException, TimeoutError):
+
+                         raise HTTPException(500)
+                             SANDBOX_PAUSE_FAILED        #pr: 状态仍不确定时，不盲目恢复主容器
+
+                         保留 _pending_sidecar_pauses[sandbox_id]
+                         保留主容器原有 Paused 时间戳
+
+                         本次请求结束，等待用户再次发送 /pause
+
+
+              3.2.12.5 self._pending_sidecar_pauses.pop(sandbox_id, None)
+                                                        #pr: 确认所有容器均已暂停，清除待处理记录
+
+                         return bool(running)
+
+                             True  → 本次进行了补做并确认成功
+                             False → 复查时已经全部暂停，无需补做
+
+                         首次暂停请求进入该函数时，两种正常返回都表示已完成暂停
+                         重复暂停请求进入该函数时，只有实际补齐才直接返回成功
+
+
+4. 暂停请求结束
+
+   4.1 退出 with self._sandbox_lifecycle_lock(sandbox_id)
+       释放当前沙箱的生命周期锁
+
+   4.2 工作线程将执行结果或异常返回 FastAPI 事件循环
+
+       成功：
+           return Response(status_code=202)
+
+       失败：
+           sandbox_http_exception_handler()
+               _normalize_error_detail(exc.detail)
+               return JSONResponse(status_code=exc.status_code, content=content)
+
+
+5. GET /v1/sandboxes/{sandbox_id}                       用户查询当前沙箱状态
+
+   5.1 lifecycle.get_sandbox(sandbox_id)
+       DockerSandboxService.get_sandbox(sandbox_id)
+
+   5.2 container = self._get_container_by_sandbox_id(sandbox_id)
+       重新通过 Docker SDK 查询主容器
+
+   5.3 self._container_to_sandbox(container, sandbox_id)
+
+       _container_lifecycle_state(container)
+           if Running and not Paused:
+               state = "Running"
+
+           if Paused:
+               state = "Paused"
+
+       _metadata_store.get_transition_time(sandbox_id, state)
+           读取与当前状态匹配的 last_transition_at
+
+       构造 SandboxStatus、Sandbox
+
+   5.4 HTTP 200 返回沙箱信息
+
+       GET 根据主容器判断沙箱状态，不会额外检查 sidecar
+       因此 GET 显示 Paused，并不能单独证明两个容器都已暂停
+
+
+6. POST /v1/sandboxes/{sandbox_id}/pause               用户再次请求暂停
+
+   6.1 重新获取生命周期锁，重新查询主容器
+
+       当前主容器已经暂停，进入第 3.2.2 步的状态检查
+
+   6.2 pending = self._pending_sidecar_pauses.get(sandbox_id)
+                                                        #pr: 区分正常重复请求与上次未完成的暂停请求
+
+       if 没有待处理记录:
+           HTTP 409                                     正常重复暂停，保持原有行为
+
+       if 主容器 ID 与原始记录不一致:
+           HTTP 409                                     不操作已经被替换的容器
+
+       if 存在待处理记录且主容器仍为原来的暂停容器:
+
+           self._reconcile_sidecar_pause(...)           #pr: 再次执行第 3.2.12 步的状态复核
+
+               成功补齐 sidecar → HTTP 202
+               原本已经全部暂停 → HTTP 409
+               仍然无法确认状态 → HTTP 500，保留记录
+
+       不重复执行主容器的 pause()
+       不重复写入主容器的 Paused 时间戳
+
+
+7. POST /v1/sandboxes/{sandbox_id}/resume              用户请求恢复沙箱
+
+   7.1 lifecycle.resume_sandbox(sandbox_id, request)
+
+       if request.timeout is not None:
+           raise HTTPException(400)
+
+       sandbox_service.resume_sandbox(sandbox_id)
+
+   7.2 with self._sandbox_lifecycle_lock(sandbox_id)
+       获取和暂停操作相同的生命周期锁
+
+   7.3 self._resume_sandbox_locked(sandbox_id)
+
+       7.3.1 container = self._get_container_by_sandbox_id(sandbox_id)
+
+             if not state.Paused:
+                 raise HTTPException(409)
+                     SANDBOX_NOT_PAUSED
+
+       7.3.2 读取 Labels，判断是否应该存在 egress sidecar
+             sidecars = self._get_egress_sidecars(sandbox_id)
+
+             if egress_expected and not sidecars:
+                 raise HTTPException(500)
+
+             辅助容器缺失时，不允许直接恢复主容器
+
+       7.3.3 resumed_sidecars = []
+             resuming_main = False
+
+             try:
+                 for sidecar in sidecars:
+
+                     if 未暂停且正在运行:
+                         continue
+
+                     if 未暂停且未运行:
+                         raise DockerException
+
+                     sidecar.unpause()
+                         POST /containers/{id}/unpause
+                         先恢复辅助容器
+
+                     resumed_sidecars.append(sidecar)
+
+                 resuming_main = True
+
+                 container.unpause()
+                     POST /containers/{id}/unpause
+                     再恢复主容器
+
+                 当前状态：
+                     main = Running
+                     side = Running
+
+       7.3.4 except DockerException as exc:
+
+                 for resumed_sidecar in reversed(resumed_sidecars):
+                     resumed_sidecar.pause()
+                     重新暂停本次已恢复的辅助容器
+
+                 if 存在回滚错误:
+                     收集错误信息
+
+                 elif resuming_main:
+                     self._raise_if_lifecycle_race(sandbox_id, exc, "resume")
+                     识别主容器的 404、409 等状态冲突
+
+                 其他失败 → raise HTTPException(500)
+
+       7.3.5 self._pending_sidecar_pauses.pop(sandbox_id, None)
+                                                        #pr: 主容器恢复成功，之前未完成的暂停记录不再有效
+
+       7.3.6 self._persist_transition(sandbox_id, "Running")
+             保存新的运行状态和转换时间
+
+   7.4 释放生命周期锁
+       return Response(status_code=202)
+
+
+8. 用户后续删除沙箱时
+
+   _cleanup_egress_sidecar(sandbox_id)
+       self._pending_sidecar_pauses.pop(sandbox_id, None)
+                                                        #pr: 清除该沙箱遗留的暂停记录，避免内存记录长期残留
+
+       继续执行原有的辅助容器清理逻辑
 ```
+
